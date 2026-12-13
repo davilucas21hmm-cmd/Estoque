@@ -170,10 +170,10 @@ const resta=p=>p.qtd-vendidos(p);
 const esc=s=>s.replace(/[&<>"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 const dbr=d=>d.split('-').reverse().join('/');
 
-let acaoOk=null;
-function confirmar(t,fn,soAviso){$('ct').textContent=t;acaoOk=fn||null;$('cn').style.display=soAviso?'none':'';abrir('dc')}
+let acaoOk=null,acaoNo=null;
+function confirmar(t,fn,soAviso,fnNo){$('ct').textContent=t;acaoOk=fn||null;acaoNo=fnNo||null;$('cn').style.display=soAviso?'none':'';abrir('dc')}
 const aviso=t=>confirmar(t,null,true);
-$('cn').onclick=()=>fechar('dc');
+$('cn').onclick=()=>{fechar('dc');const f=acaoNo;acaoNo=null;if(f)f()};
 $('cy').onclick=()=>{fechar('dc');const f=acaoOk;acaoOk=null;if(f)f()};
 const salvar=()=>{try{localStorage.setItem(KEY,JSON.stringify(produtos));agendarBk();return true}catch(e){aviso('Não foi possível salvar: a memória do navegador está cheia (muitas fotos). Faça um backup e remova algumas fotos.');return false}};
 
@@ -297,27 +297,27 @@ $('arq').onchange=e=>{const f=e.target.files[0];if(!f)return;const r=new FileRea
 $('br').onclick=()=>restaurar($('bt').value.trim());
 
 /* backup automático no GitHub (repositório privado) */
-let gh=null,ghT=null,ghSha=null;
+let gh=null,ghT=null,ghSha=null,semBk=false,ghPend=false;try{ghSha=localStorage.getItem('estoque_sha')}catch(e){}
 try{gh=JSON.parse(localStorage.getItem('estoque_gh')||'null')}catch(e){}
 const hdr=()=>({'Authorization':'Bearer '+gh.token,'Accept':'application/vnd.github+json','X-GitHub-Api-Version':'2022-11-28'});
 const ghUrl=()=>'https://api.github.com/repos/'+gh.repo+'/contents/backup.json';
 function ghStatus(t){$('gst').textContent=t;$('sub').textContent=gh?t:'Controle de produtos, vendas e lucro'}
 function b64(s){const b=new TextEncoder().encode(s);let r='';for(let i=0;i<b.length;i+=32768)r+=String.fromCharCode.apply(null,b.subarray(i,i+32768));return btoa(r)}
-function agendarBk(){if(!gh)return;clearTimeout(ghT);ghStatus('Backup pendente…');ghT=setTimeout(enviarBk,3000)}
+const salvarSha=()=>{try{ghSha?localStorage.setItem('estoque_sha',ghSha):localStorage.removeItem('estoque_sha')}catch(e){}};
+const setPend=v=>{try{v?localStorage.setItem('estoque_pend','1'):localStorage.removeItem('estoque_pend')}catch(e){}};
+const temPend=()=>{try{return localStorage.getItem('estoque_pend')==='1'}catch(e){return false}};
+function agendarBk(){if(!gh||semBk)return;setPend(true);ghPend=true;clearTimeout(ghT);ghStatus('Backup pendente…');ghT=setTimeout(enviarBk,3000)}
 async function enviarBk(){
-  if(!gh)return;
+  if(!gh)return;ghPend=false;
   if(!produtos.length){ghStatus('Sem produtos: backup não enviado (para não apagar o backup que já existe).');return}
   if(!navigator.onLine){ghStatus('Sem internet: o backup será enviado quando a conexão voltar.');return}
   const corpo=t=>JSON.stringify(Object.assign({message:'Backup '+new Date().toISOString(),content:b64(JSON.stringify(produtos))},t?{sha:t}:{}));
   const put=()=>fetch(ghUrl(),{method:'PUT',headers:hdr(),body:corpo(ghSha),cache:'no-store'});
   try{
     let r=await put();
-    if(r.status===409||r.status===422){
-      const g=await fetch(ghUrl(),{headers:hdr(),cache:'no-store'});
-      if(g.ok){ghSha=(await g.json()).sha;r=await put()}
-    }
+    if(r.status===409||r.status===422){sincronizar();return}
     if(r.ok){
-      ghSha=(await r.json()).content.sha;
+      ghSha=(await r.json()).content.sha;salvarSha();setPend(false);
       try{localStorage.setItem('estoque_bk',hoje())}catch(e){}
       ghStatus('Backup automático salvo às '+new Date().toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit'})+'.');avisoBackup();
     }else if(r.status===401||r.status===403)ghStatus('Token inválido ou vencido. Gere outro e ative de novo.');
@@ -325,15 +325,34 @@ async function enviarBk(){
     else ghStatus('Falha no backup (erro '+r.status+'). Tentarei de novo na próxima alteração.');
   }catch(e){ghStatus('Sem conexão: tentarei de novo quando a internet voltar.')}
 }
-window.addEventListener('online',()=>{if(gh)enviarBk()});
+const validar=d=>{if(!Array.isArray(d)||d.some(p=>!p||typeof p.nome!=='string'||!Array.isArray(p.vendas)))throw 0;return d};
+async function sincronizar(){
+  if(!gh||ghPend||!navigator.onLine)return;
+  try{
+    const g=await fetch(ghUrl(),{headers:hdr(),cache:'no-store'});
+    if(g.status===404){ghSha=null;salvarSha();if(produtos.length)enviarBk();else ghStatus('Backup automático ativado. Ainda não há backup na nuvem.');return}
+    if(g.status===401||g.status===403){ghStatus('Token inválido ou vencido. Gere outro e ative de novo.');return}
+    if(!g.ok){ghStatus('Não consegui verificar o backup (erro '+g.status+').');return}
+    const sha=(await g.json()).sha;
+    if(sha===ghSha){if(temPend())enviarBk();else ghStatus('Backup automático ativado. Tudo em dia.');return}
+    const r=await fetch(ghUrl(),{headers:Object.assign(hdr(),{'Accept':'application/vnd.github.raw+json'}),cache:'no-store'});
+    if(!r.ok)throw 0;
+    const dados=validar(JSON.parse(await r.text()));
+    const usar=()=>{produtos=dados;ghSha=sha;salvarSha();setPend(false);semBk=true;salvar();semBk=false;render();fechar('db');ghStatus('Dados carregados do backup: '+dados.length+' produto(s).')};
+    if(!produtos.length){usar();return}
+    if(JSON.stringify(dados)===JSON.stringify(produtos)){ghSha=sha;salvarSha();setPend(false);ghStatus('Backup automático ativado. Tudo em dia.');return}
+    confirmar('Existe um backup na nuvem com '+dados.length+' produto(s), diferente do que está neste aparelho ('+produtos.length+'). OK: carrega os dados da nuvem e substitui os deste aparelho. Cancelar: mantém os deste aparelho e atualiza a nuvem.',usar,false,()=>{ghSha=sha;salvarSha();enviarBk()});
+  }catch(e){ghStatus('Sem conexão: tentarei de novo mais tarde.')}
+}
+window.addEventListener('online',()=>{if(gh)sincronizar()});
 $('gon').onclick=()=>{
   const repo=$('ghr').value.trim().replace(/^https?:\/\/github\.com\//,'').replace(/\/+$/,''),token=$('ght').value.trim();
   if(!/^[\w.-]+\/[\w.-]+$/.test(repo)||!token){aviso('Preencha o repositório no formato usuario/nome e cole o token.');return}
-  gh={repo:repo,token:token};ghSha=null;
+  gh={repo:repo,token:token};ghSha=null;salvarSha();
   try{localStorage.setItem('estoque_gh',JSON.stringify(gh))}catch(e){}
-  $('ght').value='';enviarBk();
+  $('ght').value='';sincronizar();
 };
-$('gof').onclick=()=>{gh=null;ghSha=null;try{localStorage.removeItem('estoque_gh')}catch(e){}$('ghr').value='';$('ght').value='';ghStatus('Desligado.')};
+$('gof').onclick=()=>{gh=null;ghSha=null;salvarSha();try{localStorage.removeItem('estoque_gh')}catch(e){}$('ghr').value='';$('ght').value='';ghStatus('Desligado.')};
 $('grs').onclick=async()=>{
   if(!gh){aviso('Ative o backup automático primeiro.');return}
   try{
@@ -341,7 +360,8 @@ $('grs').onclick=async()=>{
     if(!r.ok)throw 0;restaurar(await r.text());
   }catch(e){aviso('Não consegui buscar o backup. Confira a internet, o repositório e o token.')}
 };
-if(gh)ghStatus('Backup automático ativado.');
+if(gh){ghStatus('Backup automático ativado.');sincronizar()}
+document.addEventListener('visibilitychange',()=>{if(gh&&document.visibilityState==='visible')sincronizar()});
 
 $('tudo').classList.add('on');
 render();
